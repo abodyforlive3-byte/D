@@ -1,0 +1,185 @@
+import logging
+import os
+import re
+from collections import OrderedDict
+
+import discord
+
+import skills
+from brain import Brain, is_insult, normalize
+
+logging.basicConfig(level=logging.INFO)
+
+TOKEN = os.environ["DISCORD_TOKEN"]
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+# على Railway يتحدد مسار الـ Volume تلقائياً، وبدونه تضيع الذاكرة مع كل رفع
+DATA_DIR = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", ".")
+
+brain = Brain(os.path.join(DATA_DIR, "brain.db"),
+              os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed.json"))
+
+intents = discord.Intents.default()
+intents.message_content = True
+client = discord.Client(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+
+sent: OrderedDict[int, int] = OrderedDict()  # رسالة البوت -> رقم المعلومة
+last_said: dict[int, discord.Message] = {}  # آخر رسالة من غير المالك في كل روم
+
+
+def learn_from_owner(message, text: str, ref):
+    """يتعلم من كلام المالك بدون أوامر: جمله، وكيف يرد على الناس."""
+    if not text:
+        return
+    brain.listen(text)
+    before = last_said.pop(message.channel.id, None)
+    # لو ما استخدم "رد"، نعتبر كلامه رد على آخر رسالة إذا كانت قبل أقل من دقيقتين
+    if ref is None and before and (message.created_at - before.created_at).total_seconds() < 120:
+        ref = before
+    if ref and ref.author != message.author and ref.content:
+        question = re.sub(rf"<@!?{client.user.id}>", "", ref.content).strip()
+        if ref.author != client.user and not is_insult(question):
+            brain.learn(question, text, "me")
+
+HELP = """أنا دردوف (DRF iPen AI)، أتعلم من كلامك تلقائي. وهذي أوامر اختيارية:
+`!علم الكلام = الرد` يعلمني
+`!انس الكلام` أنساه
+`!غلط` (رد على رسالتي) أشيل الرد
+`!تعلم هنا` / `!لا تتعلم` أتعلم من سوالف هذا الروم
+`!سولف هنا` / `!اسكت هنا` أرد على كل شي في الروم
+`!امسح المتعلم` أمسح اللي تعلمته من الأعضاء
+`!معلوماتي` كم أعرف"""
+
+
+def channel_list(key: str) -> set[str]:
+    return set(filter(None, (brain.get(key) or "").split(",")))
+
+
+def toggle(key: str, channel_id: int, on: bool):
+    ids = channel_list(key)
+    (ids.add if on else ids.discard)(str(channel_id))
+    brain.set(key, ",".join(ids))
+
+
+def visible_channels(guild, member):
+    # ما نكشف للعضو رومات ما يشوفها
+    return [c for c in guild.channels
+            if not isinstance(c, discord.CategoryChannel)
+            and c.permissions_for(member).view_channel]
+
+
+def room_answer(message, text: str):
+    q = normalize(text)
+    if not re.search(r"\b(روم|الروم|رومات|الرومات|قناه|القناه|شات)\b", q):
+        return None
+    channels = visible_channels(message.guild, message.author)
+    if re.search(r"(وش|ايش) (ال)?رومات|كم روم", q):
+        names = "\n".join(c.mention for c in channels)
+        return f"هذي الرومات ({len(channels)}):\n{names}"[:1900]
+    match = re.search(r"(?:وين|فين) (?:ال)?(?:روم|قناه|شات) (.+)", q)
+    if match:
+        wanted = match.group(1).removeprefix("ال")
+        found = [c.mention for c in channels if wanted in normalize(c.name)]
+        return "هذا هو: " + " ".join(found[:5]) if found else "ما فيه روم بهالاسم، دور عدل"
+    if re.search(r"وش (هذا )?الروم|احنا (في )?(اي|وش) روم", q):
+        return f"أنت في {message.channel.mention} يا ذكي"
+    return None
+
+
+async def owner_command(message, text: str) -> bool:
+    cmd, _, rest = text.partition(" ")
+    reply = None
+    if cmd == "!علم":
+        q, sep, a = rest.partition("=")
+        ok = sep and brain.learn(q, a, "owner")
+        reply = "أبشر، حفظتها" if ok else "اكتبها كذا: `!علم الكلام = الرد` (وبدون سب أهل أو دين)"
+    elif cmd == "!انس":
+        reply = "نسيتها" if brain.forget(rest) else "أصلاً ما أعرفها"
+    elif cmd == "!غلط":
+        ref = message.reference.message_id if message.reference else None
+        if ref in sent:
+            brain.forget_id(sent.pop(ref))
+            reply = "حقك علي، شلتها"
+        else:
+            reply = "رد على الرسالة الغلط واكتب `!غلط`"
+    elif text in ("!تعلم هنا", "!لا تتعلم"):
+        toggle("learn", message.channel.id, text == "!تعلم هنا")
+        reply = "من اليوم أتعلم من سوالف هالروم" if text == "!تعلم هنا" else "خلاص، ما أتعلم من هنا"
+    elif text in ("!سولف هنا", "!اسكت هنا"):
+        toggle("chat", message.channel.id, text == "!سولف هنا")
+        reply = "أبشر، بسولف هنا" if text == "!سولف هنا" else "سم، بسكت إلا إذا ناديتني"
+    elif text == "!امسح المتعلم":
+        reply = f"مسحت {brain.forget_auto()} معلومة"
+    elif text == "!معلوماتي":
+        s = brain.stats()
+        reply = f"أساسي: {s.get('seed', 0)} | منك: {s.get('owner', 0)} | من السوالف: {s.get('auto', 0)} | من كلامك: {s.get('me', 0)} رد و {brain.sentences} جملة"
+    elif text == "!مساعده":
+        reply = HELP
+    if reply is None:
+        return False
+    await message.reply(reply, mention_author=False)
+    return True
+
+
+@client.event
+async def on_ready():
+    global OWNER_ID
+    if not OWNER_ID:
+        info = await client.application_info()
+        OWNER_ID = info.team.owner_id if info.team else info.owner.id
+    logging.info("البوت شغال: %s | المالك: %s", client.user, OWNER_ID)
+
+
+@client.event
+async def on_message(message: discord.Message):
+    if message.author.bot or not message.guild:
+        return
+    text = re.sub(rf"<@!?{client.user.id}>", "", message.content).strip()
+    is_owner = message.author.id == OWNER_ID
+    if is_owner and text.startswith("!") and await owner_command(message, text):
+        return
+    if text.startswith("!"):
+        return
+
+    ref = message.reference.resolved if message.reference else None
+    ref = ref if isinstance(ref, discord.Message) else None
+    channel = str(message.channel.id)
+    name_called = re.search(r"(^| )(يا )?(بوت|دردوف|drf)( |$)", normalize(text))
+    called = (client.user in message.mentions
+              or (ref is not None and ref.author == client.user)
+              or channel in channel_list("chat")
+              or name_called
+              or re.match(r"^(قول|قل) (عمك|عمي|عمنا)$", normalize(text)))
+
+    if not is_owner:
+        last_said[message.channel.id] = message
+    elif not (called and (ref is None or ref.author == client.user)):
+        # كلامه الموجه للبوت ما ينحفظ كرد على غيره
+        learn_from_owner(message, text, ref)
+
+    if not called:
+        # التعلم: رد عضو على عضو = (كلام -> رد)
+        if (channel in channel_list("learn") and ref and not ref.author.bot
+                and ref.author != message.author
+                and not is_insult(ref.content) and not is_insult(text)
+                and not ref.content.startswith("!") and ref.content):
+            brain.learn(ref.content, message.content, "auto")
+        return
+
+    if not text:
+        answer, pid = ("سم طال عمرك" if is_owner else "وش تبي"), None
+    else:
+        # نشيل اسمه من الكلام عشان يطابق اللي تعلمه
+        said = re.sub(r"^(يا )?(دردوف|بوت|[Dd][Rr][Ff]( [Ii][Pp][Ee][Nn])?( [Aa][Ii])?)\s+", "", text)
+        if is_owner and name_called:
+            brain.listen(said)
+        fixed = None if is_insult(said) else (room_answer(message, said) or skills.answer(said))
+        answer, pid = (fixed, None) if fixed else brain.reply(said, is_owner)
+
+    msg = await message.reply(answer, mention_author=False)
+    if pid is not None:
+        sent[msg.id] = pid
+        if len(sent) > 500:
+            sent.popitem(last=False)
+
+
+client.run(TOKEN)
