@@ -5,6 +5,7 @@ from collections import OrderedDict
 
 import discord
 
+import llm
 import skills
 from brain import Brain, is_insult, normalize
 
@@ -116,7 +117,7 @@ async def owner_command(message, text: str) -> bool:
         reply = f"مسحت {brain.forget_auto()} معلومة"
     elif text == "!معلوماتي":
         s = brain.stats()
-        reply = f"أساسي: {s.get('seed', 0)} | منك: {s.get('owner', 0)} | من السوالف: {s.get('auto', 0)} | من كلامك: {s.get('me', 0)} رد و {brain.sentences} جملة"
+        reply = f"أساسي: {s.get('seed', 0)} | منك: {s.get('owner', 0)} | من السوالف: {s.get('auto', 0)} | من Groq: {s.get('groq', 0)} | من كلامك: {s.get('me', 0)} رد و {brain.sentences} جملة"
     elif text == "!مساعده":
         reply = HELP
     if reply is None:
@@ -132,6 +133,28 @@ async def on_ready():
         info = await client.application_info()
         OWNER_ID = info.team.owner_id if info.team else info.owner.id
     logging.info("البوت شغال: %s | المالك: %s", client.user, OWNER_ID)
+
+
+async def think(message, said: str, is_owner: bool):
+    """قول عمك والسب من المخ، بعدها اللي علمته، بعدها Groq، وإذا خلص فالمخ."""
+    special = is_insult(said) or re.match(r"^(قول|قل) (عمك|عمي|عمنا)$", normalize(said))
+    asked_story = re.search(r"سالفه", normalize(said)) and not llm.API_KEY
+    if not special and not asked_story:
+        taught = brain.taught(said)
+        if taught:
+            return taught
+        rooms = "، ".join(c.name for c in visible_channels(message.guild, message.author))
+        context = (f"اسم السيرفر: {message.guild.name}. الروم الحالي: {message.channel.name}. "
+                   f"الرومات: {rooms[:1500]}")
+        async with message.channel.typing():
+            generated = await llm.generate(message.channel.id, message.author.display_name,
+                                           said, is_owner, context)
+        if generated:
+            name = message.author.display_name
+            # ما نحفظ رد فيه اسم شخص أو وقت، لأنه ما يصلح لغيره
+            keep = name not in generated and not re.search(r"\d:\d\d", generated)
+            return generated, brain.remember(said, generated) if keep else None
+    return brain.reply(said, is_owner)
 
 
 @client.event
@@ -187,7 +210,7 @@ async def on_message(message: discord.Message):
         if not fixed and re.search(r"(وش|ايش) (تعلمت|تعرف)|كم تعلمت", normalize(said)):
             fixed = (f"حفظت {brain.sentences} جملة من كلامك، و {brain.stats().get('me', 0)} رد. "
                      "كل ما سولفت أكثر صرت أفهم")
-        answer, pid = (fixed, None) if fixed else brain.reply(said, is_owner)
+        answer, pid = (fixed, None) if fixed else await think(message, said, is_owner)
 
     msg = await message.reply(answer, mention_author=False)
     if text:

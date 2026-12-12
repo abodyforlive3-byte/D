@@ -135,8 +135,8 @@ def _similarity(a: list, b: list) -> float:
 
 class Brain:
     # كل ما كان المصدر أقل ثقة، لازم التشابه يكون أعلى
-    THRESHOLD = {"owner": 0.66, "me": 0.75, "seed": 0.66, "auto": 1.0}
-    BONUS = {"owner": 0.05, "me": 0.03, "seed": 0.0, "auto": -0.03}
+    THRESHOLD = {"owner": 0.66, "me": 0.75, "seed": 0.66, "auto": 1.0, "groq": 1.0}
+    BONUS = {"owner": 0.05, "me": 0.03, "seed": 0.0, "auto": -0.03, "groq": 0.02}
     MAX_AUTO = 20000
 
     def __init__(self, db_path="brain.db", seed_path=None):
@@ -184,7 +184,7 @@ class Brain:
             return False
         if is_forbidden(a) or "@everyone" in a or "@here" in a:
             return False
-        if source in ("auto", "me"):
+        if source in ("auto", "me", "groq"):
             if is_forbidden(question) or re.search(r"https?://|<[@#]|\d{6,}", question + a):
                 return False
             count = self.db.execute("SELECT COUNT(*) FROM pairs WHERE source=?", (source,)).fetchone()[0]
@@ -240,6 +240,19 @@ class Brain:
                 return sentence
         return None
 
+    def taught(self, text: str):
+        """رد علمه المالك (له الأولوية على Groq)."""
+        found = self._best(text, ("owner", "me"))
+        return (found[1], found[0]) if found else None
+
+    def remember(self, question: str, answer: str):
+        """يتعلم من رد Groq، ويرجع رقم المعلومة."""
+        if len(normalize(question).split()) < 2 or not self.learn(question, answer, "groq"):
+            return None
+        row = self.db.execute("SELECT id FROM pairs WHERE q=? AND a=?",
+                              (normalize(question), answer.strip())).fetchone()
+        return row[0] if row else None
+
     def import_lines(self, lines, source="owner") -> int:
         """يحفظ سطور "كلام = رد" دفعة وحدة."""
         rows = []
@@ -268,7 +281,7 @@ class Brain:
         self.cache.pop(pair_id, None)
 
     def forget_auto(self) -> int:
-        cur = self.db.execute("DELETE FROM pairs WHERE source IN ('auto', 'me')")
+        cur = self.db.execute("DELETE FROM pairs WHERE source IN ('auto', 'me', 'groq')")
         self.db.commit()
         self._load()
         return cur.rowcount
@@ -276,11 +289,13 @@ class Brain:
     def stats(self) -> dict:
         return dict(self.db.execute("SELECT source, COUNT(*) FROM pairs GROUP BY source"))
 
-    def _best(self, text: str):
+    def _best(self, text: str, sources=None):
         q = normalize(text)
         words = _words(q)
         best, best_score = [], 0.0
         for pid, (pq, a, source, pwords) in self.cache.items():
+            if sources and source not in sources:
+                continue
             score = 1.0 if pq == q else _similarity(words, pwords)
             if score < self.THRESHOLD[source]:
                 continue
