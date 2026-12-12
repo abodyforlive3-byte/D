@@ -170,9 +170,12 @@ async def on_message(message: discord.Message):
     else:
         # نشيل اسمه من الكلام عشان يطابق اللي تعلمه
         said = re.sub(r"^(يا )?(دردوف|بوت|[Dd][Rr][Ff]( [Ii][Pp][Ee][Nn])?( [Aa][Ii])?)\s+", "", text)
-        if is_owner and name_called:
+        if is_owner:
             brain.listen(said)
         fixed = None if is_insult(said) else (room_answer(message, said) or skills.answer(said))
+        if not fixed and re.search(r"(وش|ايش) (تعلمت|تعرف)|كم تعلمت", normalize(said)):
+            fixed = (f"حفظت {brain.sentences} جملة من كلامك، و {brain.stats().get('me', 0)} رد. "
+                     "كل ما سولفت أكثر صرت أفهم")
         answer, pid = (fixed, None) if fixed else brain.reply(said, is_owner)
 
     msg = await message.reply(answer, mention_author=False)

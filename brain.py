@@ -59,6 +59,9 @@ UNKNOWN = [
 UNKNOWN_OWNER = [
     "ما عرفتها طال عمرك، سولف علي أكثر وأتعلم",
     "سم؟ لسا أتعلم من كلامك",
+    "هاه طال عمرك؟ توني أتعلم",
+    "والله ما فهمتها، بس حفظتها",
+    "زدني سوالف، راسي لسا فاضي",
 ]
 
 
@@ -185,7 +188,7 @@ class Brain:
 
     def compose(self, prompt: str):
         """يركب جملة جديدة من الكلمات اللي تعلمها."""
-        if self.sentences < 30:
+        if self.sentences < 10:
             return None
         known = [w for w in prompt.split() if w in self.chain]
         for _ in range(20):
