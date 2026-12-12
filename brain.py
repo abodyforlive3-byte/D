@@ -13,9 +13,11 @@ INSULTS = {
 }
 
 # خطوط حمراء: ما يقولها البوت ولا يتعلمها أبد (أهل، دين، أصل، قذف)
+# بحدود الكلمة، عشان ما تنمسك كلمات عادية مثل "السلامه" و "روبلوكس"
 FORBIDDEN = re.compile(
-    r"(امك|امه|اختك|اخته|ابوك|ابوه|اهلك|عرضك|دينك|ربك|يلعن|لعن|قحب|شرموط|"
-    r"زنا|منيوك|نيك|كس |زب |عبد |بدوي|حضري|قبيلتك|رافضي)"
+    r"(?<!\S)(?:و|يا|ل|ب)?(?:(?:امك|امه|اختك|اخته|ابوك|ابوه|اهلك|عرضك|دينك|ربك)(?:م)?"
+    r"|(?:يلعن|لعن|قحب|شرموط|منيوك|نيك)\S*"
+    r"|(?:ال)?(?:زنا|كس|زب|عبد|بدوي|حضري|قبيلتك|رافضي))(?!\S)"
 )
 
 ROASTS = [
@@ -46,14 +48,19 @@ OWNER_SOFT = [
     "منك مقبولة يا راعي المحل",
 ]
 
-UNKNOWN = [
-    "والله ما أدري",
-    "ما فهمت عليك، قلها بطريقة ثانية",
-]
-
-UNKNOWN_OWNER = [
-    "والله ما أدري طال عمرك",
-    "ما فهمت عليك طال عمرك، قلها بطريقة ثانية",
+# إذا ما عنده رد محفوظ: يرد على حسب نوع الكلام بدون ما يهبد معلومة
+FALLBACKS = [
+    (r"(^| )(ليش|ليه)( |$)", ["مدري والله، أنت وش رايك ليش؟", "سؤال قوي، ما عندي له سبب"]),
+    (r"(^| )(وين|فين)( |$)", ["مدري وينه، دور عدل", "ما شفته والله"]),
+    (r"(^| )متي( |$)", ["علمي علمك، ما عندي موعد", "الله أعلم متى"]),
+    (r"(^| )(مين|منو)( |$)", ["مدري مين، أنت تعرفه؟", "ما أعرفه والله"]),
+    (r"(^| )(كيف|شلون)( |$)", ["والله ما أعرف طريقتها، اسأل مجرب", "ما جربتها صراحة"]),
+    (r"(^| )(كم|بكم)( |$)", ["ما عديتها والله", "ما عندي رقم أكيد"]),
+    (r"(^| )(وش رايك|رايك)( |$)", ["صراحة؟ على كيفك", "أشوفها تمشي الحال، وأنت؟"]),
+    (r"^(تبي|تبغي|تعرف|تقدر|ودك|هل)( |$)", ["على حسب، وش السالفة؟", "يمكن، قل وش عندك"]),
+    (r"(^| )(ابي|ابغي|ودي|نبي)( |$)", ["الله يرزقك، وبعدين؟", "حلو، ووش مانعك؟"]),
+    (r"^(وش|ايش)( |$)", ["ما عندي علم بهالشي", "مدري عنها، علمني أنت"]),
+    (r"", ["إي، وبعدين؟", "كمل، أسمعك", "طيب وش صار؟", "جد؟ سولف أكثر"]),
 ]
 
 
@@ -146,12 +153,16 @@ class Brain:
         self.sentences = 0
         for (line,) in self.db.execute("SELECT text FROM talk"):
             self._feed(line)
-        if seed_path and not self.get("seeded2"):
+        if seed_path and not self.get("seeded3"):
             for q, answers in json.loads(Path(seed_path).read_text(encoding="utf-8")).items():
                 for a in answers:
                     self.learn(q, a, "seed")
-            self.set("seeded2", "1")
+            self.set("seeded3", "1")
         self._load()
+        basics = Path(__file__).with_name("basics.txt")
+        if basics.exists() and not self.get("basics1"):
+            self.import_lines(basics.read_text(encoding="utf-8").splitlines(), "seed")
+            self.set("basics1", "1")
 
     def _load(self):
         self.cache = {
@@ -229,6 +240,22 @@ class Brain:
                 return sentence
         return None
 
+    def import_lines(self, lines, source="owner") -> int:
+        """يحفظ سطور "كلام = رد" دفعة وحدة."""
+        rows = []
+        for line in lines:
+            q, sep, a = line.partition("=")
+            q, a = normalize(q), a.strip()
+            if (sep and q and a and len(q) <= 200 and len(a) <= 300 and not is_forbidden(a)
+                    and "@everyone" not in a and "@here" not in a):
+                rows.append((q, a, source))
+        before = self.db.total_changes
+        with self.db:
+            self.db.executemany("INSERT OR IGNORE INTO pairs(q, a, source) VALUES(?,?,?)", rows)
+        added = self.db.total_changes - before
+        self._load()
+        return added
+
     def forget(self, question: str) -> int:
         cur = self.db.execute("DELETE FROM pairs WHERE q=?", (normalize(question),))
         self.db.commit()
@@ -284,4 +311,7 @@ class Brain:
         composed = self.compose(q) if re.search(r"سالفه|الف|سولف", q) else None
         if composed:
             return composed, None
-        return random.choice(UNKNOWN_OWNER if is_owner else UNKNOWN), None
+        answers = next(a for pattern, a in FALLBACKS if re.search(pattern, q))
+        answer = random.choice([a for a in answers if a != getattr(self, "last", None)])
+        self.last = answer
+        return (answer + " طال عمرك" if is_owner and not answer.endswith("؟") else answer), None

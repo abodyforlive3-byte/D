@@ -23,6 +23,7 @@ intents.message_content = True
 client = discord.Client(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 
 sent: OrderedDict[int, int] = OrderedDict()  # رسالة البوت -> رقم المعلومة
+asked: OrderedDict[int, str] = OrderedDict()  # رسالة البوت -> الكلام اللي رد عليه
 
 
 def learn_from_owner(message, text: str, ref):
@@ -37,6 +38,8 @@ def learn_from_owner(message, text: str, ref):
 
 HELP = """أنا دردوف (DRF iPen AI)، أتعلم من كلامك تلقائي. وهذي أوامر اختيارية:
 `!علم الكلام = الرد` يعلمني
+`!استورد` (مع ملف txt) أحفظ سطور كثيرة مرة وحدة
+رد على رسالتي بـ `قل كذا` أصحح ردي
 `!انس الكلام` أنساه
 `!غلط` (رد على رسالتي) أشيل الرد
 `!تعلم هنا` / `!لا تتعلم` أتعلم من سوالف هذا الروم
@@ -83,7 +86,14 @@ def room_answer(message, text: str):
 async def owner_command(message, text: str) -> bool:
     cmd, _, rest = text.partition(" ")
     reply = None
-    if cmd == "!علم":
+    if text == "!استورد":
+        file = next((f for f in message.attachments if f.filename.endswith(".txt")), None)
+        if not file or file.size > 5_000_000:
+            reply = "أرفق ملف txt (أقل من 5 ميقا) كل سطر فيه: `الكلام = الرد`"
+        else:
+            lines = (await file.read()).decode("utf-8-sig", errors="ignore").splitlines()
+            reply = f"حفظت {brain.import_lines(lines)} من {len(lines)} سطر"
+    elif cmd == "!علم":
         q, sep, a = rest.partition("=")
         ok = sep and brain.learn(q, a, "owner")
         reply = "أبشر، حفظتها" if ok else "اكتبها كذا: `!علم الكلام = الرد` (وبدون سب أهل أو دين)"
@@ -149,13 +159,21 @@ async def on_message(message: discord.Message):
         # كلامه الموجه للبوت ما ينحفظ كرد على غيره
         learn_from_owner(message, text, ref)
 
+    # التعلم: رد عضو على المالك (دايماً) أو على عضو (في روم التعلم)
+    if (not is_owner and ref and ref.content and not ref.author.bot and ref.author != message.author
+            and (ref.author.id == OWNER_ID or channel in channel_list("learn"))
+            and not ref.content.startswith("!")
+            and not is_insult(ref.content) and not is_insult(text)):
+        brain.learn(ref.content, text, "auto")
     if not called:
-        # التعلم: رد عضو على عضو = (كلام -> رد)
-        if (channel in channel_list("learn") and ref and not ref.author.bot
-                and ref.author != message.author
-                and not is_insult(ref.content) and not is_insult(text)
-                and not ref.content.startswith("!") and ref.content):
-            brain.learn(ref.content, message.content, "auto")
+        return
+
+    # ٢) التصحيح: المالك يرد على البوت ويقول "قل كذا"
+    fix = re.match(r"^(?:لا )?(?:قل|قول) (?!عم)(.+)", text, re.S)
+    if is_owner and fix and ref and ref.author == client.user and ref.id in asked:
+        ok = brain.learn(asked[ref.id], fix[1], "owner")
+        await message.reply("أبشر، المرة الجاية أقولها" if ok else "هذي ما أقدر أحفظها",
+                            mention_author=False)
         return
 
     if not text:
@@ -172,6 +190,10 @@ async def on_message(message: discord.Message):
         answer, pid = (fixed, None) if fixed else brain.reply(said, is_owner)
 
     msg = await message.reply(answer, mention_author=False)
+    if text:
+        asked[msg.id] = re.sub(r"^(يا )?(دردوف|بوت)\s+", "", text)
+        if len(asked) > 500:
+            asked.popitem(last=False)
     if pid is not None:
         sent[msg.id] = pid
         if len(sent) > 500:
