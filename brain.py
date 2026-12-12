@@ -1,10 +1,8 @@
 """مخ البوت: يتعلم أزواج (كلام -> رد) ويختار أقرب رد. بدون أي API خارجي."""
 import json
-import math
 import random
 import re
 import sqlite3
-from collections import Counter
 from pathlib import Path
 
 # إهانات خفيفة: إذا انقالت للبوت يرد عليها
@@ -49,19 +47,13 @@ OWNER_SOFT = [
 ]
 
 UNKNOWN = [
-    "وش تقول أنت؟",
-    "ما فهمت عليك، تكلم عدل",
-    "هاه؟",
-    "طيب وبعدين؟",
-    "والله ما دريت وش تبي",
+    "والله ما أدري",
+    "ما فهمت عليك، قلها بطريقة ثانية",
 ]
 
 UNKNOWN_OWNER = [
-    "ما عرفتها طال عمرك، سولف علي أكثر وأتعلم",
-    "سم؟ لسا أتعلم من كلامك",
-    "هاه طال عمرك؟ توني أتعلم",
-    "والله ما فهمتها، بس حفظتها",
-    "زدني سوالف، راسي لسا فاضي",
+    "والله ما أدري طال عمرك",
+    "ما فهمت عليك طال عمرك، قلها بطريقة ثانية",
 ]
 
 
@@ -90,22 +82,53 @@ def is_insult(text: str) -> bool:
     return False
 
 
-def _grams(text: str) -> Counter:
-    padded = f" {text} "
-    return Counter(padded[i:i + 3] for i in range(len(padded) - 2))
+# كلمات ما تغير معنى السؤال
+FILLERS = {"يا", "هو", "هي", "الحين", "طيب", "بس", "والله", "انت", "يخوي", "اخوي",
+           "بوت", "دردوف", "وش", "ايش", "و"}
+SAME = {"كيفك": "شلونك", "اخبارك": "علومك", "هلو": "هلا", "مرحبا": "هلا", "ابغي": "ابي", "ابغا": "ابي"}
 
 
-def _similarity(a: Counter, b: Counter) -> float:
-    dot = sum(v * b[k] for k, v in a.items() if k in b)
-    if not dot:
+def _words(text: str) -> list[str]:
+    words = []
+    for w in text.split():
+        if w in FILLERS:
+            continue
+        if w.startswith("ال") and len(w) > 4:
+            w = w[2:]
+        words.append(SAME.get(w, w))
+    return words
+
+
+def _grams(word: str) -> set:
+    padded = f" {word} "
+    return {padded[i:i + 3] for i in range(len(padded) - 2)}
+
+
+def _same_word(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 4:
+        return False
+    x, y = _grams(a), _grams(b)
+    return 2 * len(x & y) / (len(x) + len(y)) >= 0.7
+
+
+def _similarity(a: list, b: list) -> float:
+    """كل كلمات الجملة الأقصر لازم تكون موجودة في الثانية."""
+    short, long = sorted((list(a), list(b)), key=len)
+    if not short:
         return 0.0
-    norm = math.sqrt(sum(v * v for v in a.values())) * math.sqrt(sum(v * v for v in b.values()))
-    return dot / norm
+    for word in short:
+        match = next((w for w in long if _same_word(word, w)), None)
+        if match is None:
+            return 0.0
+        long.remove(match)
+    return len(short) / (len(short) + len(long))
 
 
 class Brain:
     # كل ما كان المصدر أقل ثقة، لازم التشابه يكون أعلى
-    THRESHOLD = {"owner": 0.55, "me": 0.68, "seed": 0.6, "auto": 0.78}
+    THRESHOLD = {"owner": 0.66, "me": 0.75, "seed": 0.66, "auto": 1.0}
     BONUS = {"owner": 0.05, "me": 0.03, "seed": 0.0, "auto": -0.03}
     MAX_AUTO = 20000
 
@@ -123,16 +146,16 @@ class Brain:
         self.sentences = 0
         for (line,) in self.db.execute("SELECT text FROM talk"):
             self._feed(line)
-        if seed_path and not self.get("seeded"):
+        if seed_path and not self.get("seeded2"):
             for q, answers in json.loads(Path(seed_path).read_text(encoding="utf-8")).items():
                 for a in answers:
                     self.learn(q, a, "seed")
-            self.set("seeded", "1")
+            self.set("seeded2", "1")
         self._load()
 
     def _load(self):
         self.cache = {
-            row[0]: (row[1], row[2], row[3], _grams(row[1]))
+            row[0]: (row[1], row[2], row[3], _words(row[1]))
             for row in self.db.execute("SELECT id, q, a, source FROM pairs")
         }
 
@@ -164,7 +187,7 @@ class Brain:
         if source == "owner":
             self._load()
         elif cur.rowcount and hasattr(self, "cache"):
-            self.cache[cur.lastrowid] = (q, a, source, _grams(q))
+            self.cache[cur.lastrowid] = (q, a, source, _words(q))
         return True
 
     def _feed(self, line: str):
@@ -218,7 +241,7 @@ class Brain:
         self.cache.pop(pair_id, None)
 
     def forget_auto(self) -> int:
-        cur = self.db.execute("DELETE FROM pairs WHERE source='auto'")
+        cur = self.db.execute("DELETE FROM pairs WHERE source IN ('auto', 'me')")
         self.db.commit()
         self._load()
         return cur.rowcount
@@ -228,10 +251,10 @@ class Brain:
 
     def _best(self, text: str):
         q = normalize(text)
-        grams = _grams(q)
+        words = _words(q)
         best, best_score = [], 0.0
-        for pid, (pq, a, source, pgrams) in self.cache.items():
-            score = 1.0 if pq == q else _similarity(grams, pgrams)
+        for pid, (pq, a, source, pwords) in self.cache.items():
+            score = 1.0 if pq == q else _similarity(words, pwords)
             if score < self.THRESHOLD[source]:
                 continue
             score += self.BONUS[source]
@@ -258,7 +281,7 @@ class Brain:
             return found[1], found[0]
         if re.match(r"^(قول|قل) ", q):
             return ("سم طال عمرك" if is_owner else "تخسي"), None
-        composed = self.compose(text)
+        composed = self.compose(q) if re.search(r"سالفه|الف|سولف", q) else None
         if composed:
             return composed, None
         return random.choice(UNKNOWN_OWNER if is_owner else UNKNOWN), None

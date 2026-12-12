@@ -23,7 +23,6 @@ intents.message_content = True
 client = discord.Client(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 
 sent: OrderedDict[int, int] = OrderedDict()  # رسالة البوت -> رقم المعلومة
-last_said: dict[int, discord.Message] = {}  # آخر رسالة من غير المالك في كل روم
 
 
 def learn_from_owner(message, text: str, ref):
@@ -31,10 +30,6 @@ def learn_from_owner(message, text: str, ref):
     if not text:
         return
     brain.listen(text)
-    before = last_said.pop(message.channel.id, None)
-    # لو ما استخدم "رد"، نعتبر كلامه رد على آخر رسالة إذا كانت قبل أقل من دقيقتين
-    if ref is None and before and (message.created_at - before.created_at).total_seconds() < 120:
-        ref = before
     if ref and ref.author != message.author and ref.content:
         question = re.sub(rf"<@!?{client.user.id}>", "", ref.content).strip()
         if ref.author != client.user and not is_insult(question):
@@ -150,9 +145,7 @@ async def on_message(message: discord.Message):
               or name_called
               or re.match(r"^(قول|قل) (عمك|عمي|عمنا)$", normalize(text)))
 
-    if not is_owner:
-        last_said[message.channel.id] = message
-    elif not (called and (ref is None or ref.author == client.user)):
+    if is_owner and not (called and (ref is None or ref.author == client.user)):
         # كلامه الموجه للبوت ما ينحفظ كرد على غيره
         learn_from_owner(message, text, ref)
 
