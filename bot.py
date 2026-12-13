@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 import re
@@ -6,6 +7,7 @@ from collections import OrderedDict
 import discord
 
 import llm
+import media
 import skills
 from brain import Brain, is_insult, normalize
 
@@ -197,6 +199,25 @@ async def on_message(message: discord.Message):
         ok = brain.learn(asked[ref.id], fix[1], "owner")
         await message.reply("أبشر، المرة الجاية أقولها" if ok else "هذي ما أقدر أحفظها",
                             mention_author=False)
+        return
+
+    # ملف مرفق، أو رد على رسالة فيها ملف
+    files = message.attachments or (ref.attachments if ref and ref.author != client.user else [])
+    if files and not is_insult(text):
+        async with message.channel.typing():
+            answer = await media.read_files(files, text)
+        await message.reply(answer, mention_author=False)
+        return
+
+    wanted = re.sub(r"^(يا )?(دردوف|بوت)\s+", "", text)
+    if media.image_request(wanted) and not is_insult(wanted):
+        async with message.channel.typing():
+            image, problem = await media.make_image(message.author.id, wanted)
+        if image:
+            await message.reply("تفضل", mention_author=False,
+                                file=discord.File(io.BytesIO(image), "dardoof.jpg"))
+        else:
+            await message.reply(problem, mention_author=False)
         return
 
     if not text:
